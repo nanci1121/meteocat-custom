@@ -1,0 +1,9 @@
+# Pyrefly config for local editing outside Home Assistant container.
+ignore-missing-imports = [
+    "homeassistant",
+    "homeassistant.*",
+    "aiohttp",
+    "aiohttp.*",
+    "voluptuous",
+    "voluptuous.*",
+]
