@@ -16,31 +16,32 @@ CONF_TOWN_ID = "town_id"
 CONF_STATION_NAME = "station_name"
 
 # Update intervals (minutes)
-UPDATE_INTERVAL_XEMA = 90       # Observations every 90 min (to save quota)
-UPDATE_INTERVAL_FORECAST = 720  # Forecast every 12 hours
-UPDATE_INTERVAL_DAILY = 1440    # Daily forecast every 24 hours
-QUOTA_CHECK_INTERVAL = 60       # Check quota every hour
+# Monthly Meteocat limits: XEMA=750, Predicció=100, Quota=300
+UPDATE_INTERVAL_XEMA = 90        # Observations every 90 min (~496/month <= 750)
+UPDATE_INTERVAL_FORECAST = 960   # Hourly forecast every 16 hours (~47/month)
+UPDATE_INTERVAL_DAILY = 1440     # Daily forecast every 24 hours (~31/month; total Predicció ~78/month <= 100)
+QUOTA_CHECK_INTERVAL = 360       # Check quota every 6 hours (~124/month <= 300)
 
 # Quota minimums (reserve tokens)
-MIN_QUOTA_XEMA = 50
-MIN_QUOTA_FORECAST = 10
+MIN_QUOTA_XEMA = 20
+MIN_QUOTA_FORECAST = 5
 
 # XEMA Variable Codes -> (name_es, unit, icon, device_class)
 XEMA_VARIABLES = {
     32: ("Temperatura", "°C", "mdi:thermometer", "temperature"),
     33: ("Humedad Relativa", "%", "mdi:water-percent", "humidity"),
+    34: ("Presión Atmosférica", "hPa", "mdi:gauge", "atmospheric_pressure"),
     35: ("Precipitación", "mm", "mdi:weather-rainy", "precipitation"),
     36: ("Irradiación Solar Global", "W/m²", "mdi:white-balance-sunny", "irradiance"),
-    40: ("Temperatura Mínima", "°C", "mdi:thermometer-chevron-down", "temperature"),
-    42: ("Temperatura Máxima", "°C", "mdi:thermometer-chevron-up", "temperature"),
-    46: ("Velocidad del viento (escalar)", "km/h", "mdi:weather-windy", None),
+    40: ("Temperatura Máxima", "°C", "mdi:thermometer-chevron-up", "temperature"),
+    42: ("Temperatura Mínima", "°C", "mdi:thermometer-chevron-down", "temperature"),
+    46: ("Velocidad del viento (escalar)", "m/s", "mdi:weather-windy", "wind_speed"),
     47: ("Dirección del viento (escalar)", "°", "mdi:compass", None),
     26: ("Velocidad del Viento", "m/s", "mdi:weather-windy", "wind_speed"),
     27: ("Dirección del Viento", "°", "mdi:compass", None),
     28: ("Racha de Viento", "m/s", "mdi:weather-windy-variant", None),
     56: ("Racha de Viento (10m)", "m/s", "mdi:weather-windy-variant", None),
     64: ("Nubosidad", "octas", "mdi:cloud", None),
-    71: ("Presión Atmosférica", "hPa", "mdi:gauge", "atmospheric_pressure"),
 }
 
 # Forecast variable mapping

@@ -103,7 +103,7 @@ class MeteocatWeather(CoordinatorEntity, WeatherEntity):
         if not self.coordinator.data:
             return None
         obs = self.coordinator.data.get("observations", {})
-        pres_data = obs.get(71)
+        pres_data = obs.get(34)
         if pres_data:
             return pres_data.get("value")
         return None
@@ -117,9 +117,8 @@ class MeteocatWeather(CoordinatorEntity, WeatherEntity):
         wind_data = obs.get(46) or obs.get(26)
         if wind_data:
             val = wind_data.get("value")
-            if obs.get(46) is None and val is not None:
+            if val is not None:
                 return round(val * 3.6, 1)
-            return val
         return None
 
     @property
