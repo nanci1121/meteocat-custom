@@ -1,6 +1,7 @@
 """Constants for the Meteocat Custom integration."""
 
 DOMAIN = "meteocat_custom"
+VERSION = "1.2.1"
 
 # API Base URLs
 API_BASE_URL = "https://api.meteo.cat"

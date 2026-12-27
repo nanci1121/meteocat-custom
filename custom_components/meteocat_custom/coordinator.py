@@ -31,6 +31,8 @@ _LOGGER = logging.getLogger(__name__)
 
 STORAGE_VERSION = 1
 RATE_LIMIT_BACKOFF_HOURS = 6
+HTTP_ERROR_BACKOFF_HOURS = 1
+ERROR_BODY_MAX_CHARS = 300
 
 
 def _parse_dt(value: str | None) -> datetime | None:
@@ -44,6 +46,21 @@ def _parse_dt(value: str | None) -> datetime | None:
         return None
 
 
+async def _read_error_body(resp: aiohttp.ClientResponse, api_key: str) -> str:
+    """Read up to ERROR_BODY_MAX_CHARS from response body without ever exposing API key."""
+    try:
+        text = (await resp.text()).strip()
+        if not text:
+            return "<vacío>"
+        if api_key:
+            text = text.replace(api_key, "***")
+        if len(text) > ERROR_BODY_MAX_CHARS:
+            return f"{text[:ERROR_BODY_MAX_CHARS]}..."
+        return text
+    except Exception as err:
+        return f"<no legible: {err}>"
+
+
 class MeteocatCoordinator(DataUpdateCoordinator):
     """Coordinator to manage fetching data from Meteocat API."""
 
@@ -55,11 +72,16 @@ class MeteocatCoordinator(DataUpdateCoordinator):
         self.station_name = entry.data.get(CONF_STATION_NAME, self.station_id)
         self.headers = {"x-api-key": self.api_key, "Accept": "application/json"}
 
-        # Persistent cache so HA restarts do not burn quota or reset entities to unknown
+        # Persistent cache so HA restarts do not burn quota, lose pauses, or reset entities to unknown
         self._store: Store = Store(
             hass, STORAGE_VERSION, f"{DOMAIN}_{entry.entry_id}_cache"
         )
         self._cache_loaded = False
+
+        # XEMA observations cache + backoff
+        self._observations: dict[int, dict] = {}
+        self._last_observations_fetch: datetime | None = None
+        self._xema_retry_after: datetime | None = None
 
         # Quota tracking
         self._quotas: dict[str, dict] = {}
@@ -83,7 +105,7 @@ class MeteocatCoordinator(DataUpdateCoordinator):
         )
 
     async def _async_load_cache(self) -> None:
-        """Load cached forecast and quota data from HA storage once on startup."""
+        """Load cached observations, forecasts, quotas and backoffs from HA storage once on startup."""
         if self._cache_loaded:
             return
         self._cache_loaded = True
@@ -91,17 +113,42 @@ class MeteocatCoordinator(DataUpdateCoordinator):
             cached = await self._store.async_load()
             if not isinstance(cached, dict):
                 return
+
+            # Observations (convert JSON string keys back to int variable codes; compatible with v1.2.0)
+            raw_obs = cached.get("observations") or {}
+            if isinstance(raw_obs, dict):
+                parsed_obs: dict[int, dict] = {}
+                for k, v in raw_obs.items():
+                    try:
+                        if isinstance(v, dict):
+                            parsed_obs[int(k)] = v
+                    except (ValueError, TypeError):
+                        continue
+                self._observations = parsed_obs
+            self._last_observations_fetch = _parse_dt(
+                cached.get("last_observations_fetch")
+            )
+            self._xema_retry_after = _parse_dt(cached.get("xema_retry_after"))
+
+            # Quotas
             self._quotas = cached.get("quotas") or {}
             self._last_quota_check = _parse_dt(cached.get("last_quota_check"))
+
+            # Hourly & daily forecasts + backoffs
             self._forecast_data = cached.get("forecast")
             self._last_forecast_fetch = _parse_dt(cached.get("last_forecast_fetch"))
+            self._forecast_retry_after = _parse_dt(cached.get("forecast_retry_after"))
+
             self._daily_forecast_data = cached.get("daily_forecast")
             self._last_daily_forecast_fetch = _parse_dt(
                 cached.get("last_daily_forecast_fetch")
             )
+            self._daily_retry_after = _parse_dt(cached.get("daily_retry_after"))
+
             _LOGGER.debug(
-                "Caché persistente cargada para Meteocat %s (cuotas=%s, horaria=%s, diaria=%s)",
+                "Caché persistente cargada para Meteocat %s (xema=%d, cuotas=%s, horaria=%s, diaria=%s)",
                 self.station_id,
+                len(self._observations),
                 bool(self._quotas),
                 bool(self._forecast_data),
                 bool(self._daily_forecast_data),
@@ -110,10 +157,21 @@ class MeteocatCoordinator(DataUpdateCoordinator):
             _LOGGER.warning("No se pudo cargar la caché de Meteocat: %s", err)
 
     async def _async_save_cache(self) -> None:
-        """Persist forecast and quota data to HA storage."""
+        """Persist observations, forecasts, quotas and retry pauses to HA storage."""
         try:
             await self._store.async_save(
                 {
+                    "observations": {str(k): v for k, v in self._observations.items()},
+                    "last_observations_fetch": (
+                        self._last_observations_fetch.isoformat()
+                        if self._last_observations_fetch
+                        else None
+                    ),
+                    "xema_retry_after": (
+                        self._xema_retry_after.isoformat()
+                        if self._xema_retry_after
+                        else None
+                    ),
                     "quotas": self._quotas,
                     "last_quota_check": (
                         self._last_quota_check.isoformat()
@@ -126,10 +184,20 @@ class MeteocatCoordinator(DataUpdateCoordinator):
                         if self._last_forecast_fetch
                         else None
                     ),
+                    "forecast_retry_after": (
+                        self._forecast_retry_after.isoformat()
+                        if self._forecast_retry_after
+                        else None
+                    ),
                     "daily_forecast": self._daily_forecast_data,
                     "last_daily_forecast_fetch": (
                         self._last_daily_forecast_fetch.isoformat()
                         if self._last_daily_forecast_fetch
+                        else None
+                    ),
+                    "daily_retry_after": (
+                        self._daily_retry_after.isoformat()
+                        if self._daily_retry_after
                         else None
                     ),
                 }
@@ -142,7 +210,7 @@ class MeteocatCoordinator(DataUpdateCoordinator):
         await self._async_load_cache()
 
         data: dict[str, Any] = {
-            "observations": {},
+            "observations": dict(self._observations),
             "forecast": self._forecast_data,
             "daily_forecast": self._daily_forecast_data,
             "quotas": dict(self._quotas),
@@ -158,8 +226,9 @@ class MeteocatCoordinator(DataUpdateCoordinator):
                 if await self._update_quotas(session, data):
                     cache_dirty = True
 
-                # 2. Fetch XEMA observations (if quota allows)
-                await self._fetch_observations(session, data)
+                # 2. Fetch XEMA observations (using UTC date and backoff protection)
+                if await self._fetch_observations(session, data):
+                    cache_dirty = True
 
                 # 3. Fetch hourly forecast (respecting UPDATE_INTERVAL_FORECAST)
                 if await self._fetch_forecast(session, data):
@@ -214,27 +283,34 @@ class MeteocatCoordinator(DataUpdateCoordinator):
                         }
                     self._quotas = new_quotas
                     self._last_quota_check = now
-                    if self._has_quota("Predicció", MIN_QUOTA_FORECAST):
-                        self._forecast_retry_after = None
-                        self._daily_retry_after = None
                     data["quotas"] = dict(self._quotas)
                     _LOGGER.debug("Cuotas actualizadas: %s", data["quotas"])
                     return True
 
+                body = await _read_error_body(resp, self.api_key)
                 if resp.status == 429:
                     _LOGGER.warning(
-                        "Rate limit (429) consultando cuotas; reintentando en %d min y manteniendo caché",
+                        "Rate limit (429) consultando cuotas (%s); pausa de %d min y manteniendo caché. Respuesta: %s",
+                        API_QUOTA_URL,
                         QUOTA_CHECK_INTERVAL,
+                        body,
                     )
                     self._last_quota_check = now
                     data["quotas"] = dict(self._quotas)
-                    return False
+                    return True
 
                 _LOGGER.warning(
-                    "No se pudieron obtener cuotas (HTTP %s), manteniendo caché",
+                    "Error HTTP %s consultando cuotas (%s); pausa de %d h y manteniendo caché. Respuesta: %s",
                     resp.status,
+                    API_QUOTA_URL,
+                    HTTP_ERROR_BACKOFF_HOURS,
+                    body,
+                )
+                self._last_quota_check = now - timedelta(
+                    minutes=max(0, QUOTA_CHECK_INTERVAL - HTTP_ERROR_BACKOFF_HOURS * 60)
                 )
                 data["quotas"] = dict(self._quotas)
+                return True
         except Exception as err:
             _LOGGER.warning(
                 "Error obteniendo cuotas: %s. Manteniendo datos en caché.", err
@@ -259,30 +335,45 @@ class MeteocatCoordinator(DataUpdateCoordinator):
         # If we can't find the plan, allow (optimistic)
         return True
 
-    async def _fetch_observations(self, session: aiohttp.ClientSession, data: dict) -> None:
+    async def _fetch_observations(self, session: aiohttp.ClientSession, data: dict) -> bool:
         """Fetch all XEMA observations in a single bulk request (saves massive quota)."""
+        now = datetime.now(timezone.utc)
+
+        if self._xema_retry_after and now < self._xema_retry_after:
+            _LOGGER.debug(
+                "Consulta masiva XEMA en pausa hasta %s, manteniendo caché",
+                self._xema_retry_after.isoformat(),
+            )
+            data["observations"] = dict(self._observations)
+            return False
+
         if not self._has_quota("XEMA", 1):
             _LOGGER.warning("Cuota XEMA insuficiente, omitiendo observaciones")
-            return
+            data["observations"] = dict(self._observations)
+            return False
 
-        now = datetime.now()
-        today_str = now.strftime("%Y/%m/%d")
+        # Meteocat XEMA API expects UTC date (local time after midnight in CET/CEST is a future UTC day -> HTTP 400)
+        today_utc_str = now.strftime("%Y/%m/%d")
+        url = f"{API_XEMA_URL}/estacions/mesurades/{self.station_id}/{today_utc_str}"
 
         try:
-            # This endpoint returns ALL variables for the day in one single call (1 token!).
+            # This endpoint returns ALL variables for the UTC day in one single call (1 token!).
             # Response structure: [{codi: "WP", variables: [{codi: 32, lectures: [{data, valor}]}]}]
-            url = f"{API_XEMA_URL}/estacions/mesurades/{self.station_id}/{today_str}"
             async with session.get(
                 url, headers=self.headers, timeout=aiohttp.ClientTimeout(total=20)
             ) as resp:
                 if resp.status == 200:
+                    had_pause = self._xema_retry_after is not None
+                    self._xema_retry_after = None
                     all_stations = await resp.json()
                     if not all_stations:
                         _LOGGER.debug(
-                            "No hay lecturas para hoy en la estación %s",
+                            "No hay lecturas todavía para %s (UTC) en la estación %s; manteniendo caché",
+                            today_utc_str,
                             self.station_id,
                         )
-                        return
+                        data["observations"] = dict(self._observations)
+                        return had_pause
 
                     latest_by_var: dict[int, dict] = {}
 
@@ -314,25 +405,53 @@ class MeteocatCoordinator(DataUpdateCoordinator):
                                     v_value,
                                 )
 
-                    data["observations"] = latest_by_var
+                    if latest_by_var:
+                        self._observations = latest_by_var
+                        self._last_observations_fetch = now
+                    data["observations"] = dict(self._observations)
                     _LOGGER.info(
-                        "Actualizadas %d variables XEMA para la estación %s (Consulta Única)",
+                        "Actualizadas %d variables XEMA para la estación %s (%s UTC)",
                         len(latest_by_var),
                         self.station_id,
+                        today_utc_str,
                     )
+                    return bool(latest_by_var) or had_pause
 
-                elif resp.status == 429:
-                    _LOGGER.warning("Rate limit alcanzado (429) en consulta masiva XEMA.")
+                body = await _read_error_body(resp, self.api_key)
+                if resp.status == 429:
+                    _LOGGER.warning(
+                        "Rate limit (429) en consulta masiva XEMA (%s); pausa de %d h y manteniendo caché. Respuesta: %s",
+                        url,
+                        RATE_LIMIT_BACKOFF_HOURS,
+                        body,
+                    )
+                    self._xema_retry_after = now + timedelta(
+                        hours=RATE_LIMIT_BACKOFF_HOURS
+                    )
                     for key in self._quotas:
                         if "xema" in key.lower():
                             self._quotas[key]["remaining"] = 0
-                else:
-                    _LOGGER.warning("Error en consulta masiva XEMA: HTTP %s", resp.status)
+                    data["observations"] = dict(self._observations)
+                    return True
+
+                _LOGGER.warning(
+                    "Error HTTP %s en consulta masiva XEMA (%s); pausa de %d h y manteniendo caché. Respuesta: %s",
+                    resp.status,
+                    url,
+                    HTTP_ERROR_BACKOFF_HOURS,
+                    body,
+                )
+                self._xema_retry_after = now + timedelta(hours=HTTP_ERROR_BACKOFF_HOURS)
+                data["observations"] = dict(self._observations)
+                return True
 
         except asyncio.TimeoutError:
-            _LOGGER.warning("Timeout en consulta masiva XEMA")
+            _LOGGER.warning("Timeout en consulta masiva XEMA (%s)", url)
+            data["observations"] = dict(self._observations)
         except Exception as err:
-            _LOGGER.error("Error inesperado en consulta masiva XEMA: %s", err)
+            _LOGGER.error("Error inesperado en consulta masiva XEMA (%s): %s", url, err)
+            data["observations"] = dict(self._observations)
+        return False
 
     async def _fetch_forecast(self, session: aiohttp.ClientSession, data: dict) -> bool:
         """Fetch municipal hourly forecast respecting UPDATE_INTERVAL_FORECAST."""
@@ -358,8 +477,8 @@ class MeteocatCoordinator(DataUpdateCoordinator):
             data["forecast"] = self._forecast_data
             return False
 
+        url = f"{API_FORECAST_URL}/municipalHoraria/{self.town_id}"
         try:
-            url = f"{API_FORECAST_URL}/municipalHoraria/{self.town_id}"
             async with session.get(
                 url, headers=self.headers, timeout=aiohttp.ClientTimeout(total=15)
             ) as resp:
@@ -371,18 +490,33 @@ class MeteocatCoordinator(DataUpdateCoordinator):
                     data["forecast"] = forecast
                     _LOGGER.info("Predicción municipal actualizada para %s", self.town_id)
                     return True
+
+                body = await _read_error_body(resp, self.api_key)
                 if resp.status == 429:
                     _LOGGER.warning(
-                        "Rate limit (429) en predicción horaria; pausa de %d h y usando caché",
+                        "Rate limit (429) en predicción horaria (%s); pausa de %d h y usando caché. Respuesta: %s",
+                        url,
                         RATE_LIMIT_BACKOFF_HOURS,
+                        body,
                     )
                     self._forecast_retry_after = now + timedelta(
                         hours=RATE_LIMIT_BACKOFF_HOURS
                     )
                     data["forecast"] = self._forecast_data
-                else:
-                    _LOGGER.warning("Error obteniendo predicción: HTTP %s", resp.status)
-                    data["forecast"] = self._forecast_data
+                    return True
+
+                _LOGGER.warning(
+                    "Error HTTP %s obteniendo predicción horaria (%s); pausa de %d h y usando caché. Respuesta: %s",
+                    resp.status,
+                    url,
+                    HTTP_ERROR_BACKOFF_HOURS,
+                    body,
+                )
+                self._forecast_retry_after = now + timedelta(
+                    hours=HTTP_ERROR_BACKOFF_HOURS
+                )
+                data["forecast"] = self._forecast_data
+                return True
         except Exception as err:
             _LOGGER.warning("Error obteniendo predicción: %s, usando caché", err)
             data["forecast"] = self._forecast_data
@@ -414,8 +548,8 @@ class MeteocatCoordinator(DataUpdateCoordinator):
             data["daily_forecast"] = self._daily_forecast_data
             return False
 
+        url = f"{API_FORECAST_DAILY_URL}/{self.town_id}"
         try:
-            url = f"{API_FORECAST_DAILY_URL}/{self.town_id}"
             async with session.get(
                 url, headers=self.headers, timeout=aiohttp.ClientTimeout(total=15)
             ) as resp:
@@ -429,20 +563,33 @@ class MeteocatCoordinator(DataUpdateCoordinator):
                         "Predicción diaria (8 días) actualizada para %s", self.town_id
                     )
                     return True
+
+                body = await _read_error_body(resp, self.api_key)
                 if resp.status == 429:
                     _LOGGER.warning(
-                        "Rate limit (429) en predicción diaria; pausa de %d h y usando caché",
+                        "Rate limit (429) en predicción diaria (%s); pausa de %d h y usando caché. Respuesta: %s",
+                        url,
                         RATE_LIMIT_BACKOFF_HOURS,
+                        body,
                     )
                     self._daily_retry_after = now + timedelta(
                         hours=RATE_LIMIT_BACKOFF_HOURS
                     )
                     data["daily_forecast"] = self._daily_forecast_data
-                else:
-                    _LOGGER.warning(
-                        "Error obteniendo predicción diaria: HTTP %s", resp.status
-                    )
-                    data["daily_forecast"] = self._daily_forecast_data
+                    return True
+
+                _LOGGER.warning(
+                    "Error HTTP %s obteniendo predicción diaria (%s); pausa de %d h y usando caché. Respuesta: %s",
+                    resp.status,
+                    url,
+                    HTTP_ERROR_BACKOFF_HOURS,
+                    body,
+                )
+                self._daily_retry_after = now + timedelta(
+                    hours=HTTP_ERROR_BACKOFF_HOURS
+                )
+                data["daily_forecast"] = self._daily_forecast_data
+                return True
         except Exception as err:
             _LOGGER.warning("Error obteniendo predicción diaria: %s, usando caché", err)
             data["daily_forecast"] = self._daily_forecast_data

@@ -18,7 +18,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, SKY_STATES
+from .const import DOMAIN, VERSION, SKY_STATES
 from .coordinator import MeteocatCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -29,7 +29,7 @@ async def async_setup_entry(
 ) -> None:
     """Set up the Meteocat weather entity."""
     coordinator: MeteocatCoordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([MeteocatWeather(coordinator)], update_before_add=True)
+    async_add_entities([MeteocatWeather(coordinator)])
 
 
 class MeteocatWeather(CoordinatorEntity, WeatherEntity):
@@ -57,7 +57,7 @@ class MeteocatWeather(CoordinatorEntity, WeatherEntity):
             "name": f"Meteocat {self.coordinator.station_name}",
             "manufacturer": "Servei Meteorològic de Catalunya",
             "model": f"Estació {self.coordinator.station_id}",
-            "sw_version": "1.0.0",
+            "sw_version": VERSION,
         }
 
     @property

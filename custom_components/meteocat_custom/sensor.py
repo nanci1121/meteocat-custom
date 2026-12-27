@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, XEMA_VARIABLES, FORECAST_VARIABLES, SKY_STATES
+from .const import DOMAIN, VERSION, XEMA_VARIABLES, FORECAST_VARIABLES, SKY_STATES
 from .coordinator import MeteocatCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -64,7 +64,7 @@ async def async_setup_entry(
     entities.append(MeteocatQuotaSensor(coordinator, "Predicció"))
     entities.append(MeteocatQuotaSensor(coordinator, "Quota"))
 
-    async_add_entities(entities, update_before_add=True)
+    async_add_entities(entities)
 
 
 class MeteocatObservationSensor(CoordinatorEntity, SensorEntity):
@@ -91,7 +91,7 @@ class MeteocatObservationSensor(CoordinatorEntity, SensorEntity):
             "name": f"Meteocat {self.coordinator.station_name}",
             "manufacturer": "Servei Meteorològic de Catalunya",
             "model": f"Estació {self.coordinator.station_id}",
-            "sw_version": "1.0.0",
+            "sw_version": VERSION,
         }
 
     @property
@@ -141,7 +141,7 @@ class MeteocatForecastSensor(CoordinatorEntity, SensorEntity):
             "name": f"Meteocat {self.coordinator.station_name}",
             "manufacturer": "Servei Meteorològic de Catalunya",
             "model": f"Estació {self.coordinator.station_id}",
-            "sw_version": "1.0.0",
+            "sw_version": VERSION,
         }
 
     @property
@@ -263,7 +263,7 @@ class MeteocatQuotaSensor(CoordinatorEntity, SensorEntity):
             "name": f"Meteocat {self.coordinator.station_name}",
             "manufacturer": "Servei Meteorològic de Catalunya",
             "model": f"Estació {self.coordinator.station_id}",
-            "sw_version": "1.0.0",
+            "sw_version": VERSION,
         }
 
     @property
